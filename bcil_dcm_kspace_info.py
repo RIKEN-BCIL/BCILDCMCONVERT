@@ -309,18 +309,81 @@ class BcilDcmKspaceInfo:
             self.logger.warning("Warning: cannot get dwell_time_read. " + str(e))
         return dtr
 
+    def gen_recon_matrix_pe(self) -> Optional[int]:
+        """Number of phase-encode lines in the RECONSTRUCTED image. Taken from the image itself (Rows or Columns,
+        divided by the number of tiles for a mosaic), as dcm2niix does for ReconMatrixPE; if that is not
+        available, from the protocol: base resolution x phase FOV / readout FOV, doubled when in-plane
+        interpolation is on. Differs from the acquired lines (AcquisitionMatrixText) whenever the phase
+        resolution is below 100 % or the image is interpolated."""
+        try:
+            pe_dir = str(self.input.in_plane_phase_encodeing_direction or "").upper()
+            rows, cols = int(self.ds.Rows), int(self.ds.Columns)
+            if "MOSAIC" in [str(x).upper() for x in getattr(self.ds, "ImageType", [])]:
+                import math
+                n_img = None
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore")
+                    import nibabel.nicom.csareader as c
+                    csa = c.get_csa_header(self.ds)
+                    if csa:
+                        n_img = c.get_scalar(csa, "NumberOfImagesInMosaic")
+                if n_img:
+                    n_tiles = int(math.ceil(math.sqrt(int(n_img))))
+                    rows, cols = rows // n_tiles, cols // n_tiles
+                else:
+                    rows = cols = None
+            if rows and pe_dir.startswith("ROW"):
+                return cols
+            if rows and pe_dir.startswith("COL"):
+                return rows
+        except Exception:
+            pass
+        if self.ascii_data is None:
+            return None
+        try:
+            base = float(self.ascii_data["sKSpace.lBaseResolution"])
+            ph_fov = float(self.ascii_data["sSliceArray.asSlice[0].dPhaseFOV"])
+            ro_fov = float(self.ascii_data["sSliceArray.asSlice[0].dReadoutFOV"])
+        except (KeyError, ValueError, TypeError):
+            return None
+        n = int(round(base * ph_fov / ro_fov))
+        interp = str(self.ascii_data.get("sKSpace.uc2DInterpolation", "0")).strip().lower()
+        if interp not in ("0", "0x0", "", "false"):
+            n *= 2
+        return n
+
     def gen_dwell_time_phase(self) -> str:
+        """Effective echo spacing of the reconstructed image, 1 / (BandwidthPerPixelPhaseEncode x ReconMatrixPE),
+        as FSL topup/eddy and dcm2niix (EffectiveEchoSpacing) define it. Until 2026-12 the acquired phase-encode
+        lines (first value of AcquisitionMatrixText) were used instead, which overestimates the echo spacing
+        (and the total readout time) whenever fewer lines are acquired than reconstructed, e.g. by 11 % for a
+        90 % phase resolution."""
         dtp = None
         err_str = "Warning: cannot get dwell_time_phase. "
-        if self.input.acquisition_matrix_text is None or self.input.bandwidth_per_pixel_phase_encode is None:
-            self.logger.warning(err_str + "(required: acquisition_matrix_text, bandwidth_per_pixel_phase_encode)")
+        if self.input.bandwidth_per_pixel_phase_encode is None:
+            self.logger.warning(err_str + "(required: bandwidth_per_pixel_phase_encode)")
             return dtp
+        am_num = None
+        if self.input.acquisition_matrix_text is not None:
+            try:
+                ast_num = self.input.acquisition_matrix_text.find("*")
+                am_num = float(self.input.acquisition_matrix_text[:ast_num].rstrip('p'))
+            except (ValueError, TypeError):
+                am_num = None
+        recon = self.gen_recon_matrix_pe()
+        n_pe = recon if recon else am_num
+        if n_pe is None:
+            self.logger.warning(err_str + "(required: reconstructed or acquired phase-encode matrix)")
+            return dtp
+        if recon is None:
+            self.logger.warning("Warning: reconstructed phase-encode matrix not found; the dwell time phase uses the "
+                                "acquired lines (%s) and is wrong if the phase resolution is below 100 %%." % am_num)
+        elif am_num is not None and abs(am_num - recon) > 0:
+            self.logger.info("Info: %d phase-encode lines acquired, %d reconstructed; the dwell time phase uses the "
+                             "reconstructed matrix." % (am_num, recon))
         try:
-            ast_num = self.input.acquisition_matrix_text.find("*")
-            am_num = self.input.acquisition_matrix_text[:ast_num].rstrip('p')
-            dtp = str(1 / (float(self.input.bandwidth_per_pixel_phase_encode) * float(am_num)))
-
-        except (ValueError, TypeError) as e:
+            dtp = str(1 / (float(self.input.bandwidth_per_pixel_phase_encode) * float(n_pe)))
+        except (ValueError, TypeError, ZeroDivisionError) as e:
             self.logger.error(err_str + str(e))
             dtp = None
         return dtp
