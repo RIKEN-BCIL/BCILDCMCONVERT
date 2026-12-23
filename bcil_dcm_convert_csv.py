@@ -89,6 +89,8 @@ class SeriesCsvData(BaseCsvData):
         'Multi-band factor': {"dtype": str, "fil_val": "NONE", },
         'PhasePartialFourier': {"dtype": str, "fil_val": "NONE", },
         'SlicePartialFourier': {"dtype": str, "fil_val": "NONE", },
+        'Max b-value': {"dtype": str, "fil_val": "NONE", },
+        'N directions': {"dtype": str, "fil_val": "NONE", },
         'Total Count of DICOMs': {"dtype": int, "fil_val": 0, },
         'Example DICOM': {"dtype": str, "fil_val": "NONE", },
         'Series UID': {"dtype": str, "fil_val": "NONE", },
