@@ -20,6 +20,9 @@ from collections import namedtuple, Counter
 import bcil_dcm_convert_logger
 from bcil_dcm_convert_csv import SeriesCsvData, StudyCsvData, DcmCsvData
 
+# Separator for the multi-valued Scanning Sequence (0018,0020).
+# A backslash is what DICOM itself uses for multi-valued elements.
+SCANNING_SEQUENCE_SEP = "\\"
 
 def get_diffusion_info(ds, sequence_name=None):
     """Return (max b-value, number of diffusion directions) for one series.
@@ -68,7 +71,6 @@ def get_diffusion_info(ds, sequence_name=None):
     if not bvals:
         return None, None
     return "{:g}".format(max(bvals)), None
-
 
 class BcilDcmConvert:
 
@@ -359,7 +361,7 @@ class BcilDcmConvert:
                 read_count += 1
 
                 try:
-                    ds = pydicom.read_file(file)
+                    ds = pydicom.dcmread(file)
                 except InvalidDicomError:
                     self.logger.warning("Warning : skip file (can not read) : " + file)
                     continue
@@ -534,8 +536,13 @@ class BcilDcmConvert:
             variable_data['Matrix'] = matrix_val
 
         # Scanning Sequence
+        # DICOM (0018,0020) is multi-valued (e.g. ['GR','IR']). Join with a single
+        # separator so that all three code paths below produce the same notation;
+        # previously this path emitted "GRIR", the interoperability path "GR-IR"
+        # and the extended path "GR EPI", which made downstream parsing unreliable.
         if "0x00180020" in ds:
-            variable_data['Scanning_Sequence'] = ''.join(map(str, ds["0x00180020"].value))
+            variable_data['Scanning_Sequence'] = SCANNING_SEQUENCE_SEP.join(
+                map(str, ds["0x00180020"].value))
         # Pixel size
         if "0x00280030" in ds:
             variable_data['Pixel_size'] = ' '.join(map(str, ds["0x00280030"].value))
@@ -585,17 +592,24 @@ class BcilDcmConvert:
                 variable_data['Image Type'] = hdr002111fe["0x00211175"].value if "0x00211175" in hdr002111fe else None
 
         # Scanning Sequence
+        # Enhanced MR Image Storage has no (0018,0020); rebuild it from the
+        # MR Image Frame Type macro. InversionRecovery (0018,9009) was not read
+        # before, so an MPRAGE came out as "GR" instead of "GR\\IR" and could not be
+        # told apart from a plain gradient-echo (e.g. a B1/BIAS map).
         ss_ary = []
         if "0x00189008" in ds:
             if ds["0x00189008"].value == "GRADIENT":
                 ss_ary.append("GR")
             if ds["0x00189008"].value == "SPIN":
                 ss_ary.append("SE")
+        if "0x00189009" in ds:
+            if ds["0x00189009"].value == "YES":
+                ss_ary.append("IR")
         if "0x00189018" in ds:
             if ds["0x00189018"].value == "YES":
-                ss_ary.append("EPI")
+                ss_ary.append("EP")
         if len(ss_ary) > 0:
-            variable_data['Scanning_Sequence'] = " ".join(ss_ary)
+            variable_data['Scanning_Sequence'] = SCANNING_SEQUENCE_SEP.join(ss_ary)
 
         # Matrix
         row = ds["0x00280010"].value if "0x00280010" in ds else None
@@ -628,7 +642,8 @@ class BcilDcmConvert:
 
         # Scanning Sequence
         if "0x00180020" in ds:
-            variable_data['Scanning_Sequence'] = '-'.join(map(str, ds["0x00180020"].value))
+            variable_data['Scanning_Sequence'] = SCANNING_SEQUENCE_SEP.join(
+                map(str, ds["0x00180020"].value))
         # Pixel size
         if "0x00280030" in ds:
             variable_data['Pixel_size'] = ' '.join(map(str, ds["0x00280030"].value))
