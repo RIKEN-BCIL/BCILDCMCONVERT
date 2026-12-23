@@ -21,6 +21,55 @@ import bcil_dcm_convert_logger
 from bcil_dcm_convert_csv import SeriesCsvData, StudyCsvData, DcmCsvData
 
 
+def get_diffusion_info(ds, sequence_name=None):
+    """Return (max b-value, number of diffusion directions) for one series.
+
+    A diffusion series carries several b-values (a b0 plus one or more shells),
+    so a single "b-value" would be misleading: reading only the example DICOM can
+    land on a b0 frame and make a DWI look like a fieldmap. Report the maximum.
+
+    Where the value lives depends on the DICOM flavour:
+      Siemens Classic  (0019,100C) B_value in the CSA header
+      Enhanced         (5200,9230) per-frame -> (0018,9117) -> (0018,9087)
+      DICOM standard   (0018,9087) DiffusionBValue
+    Siemens also encodes both numbers in the Pulse Sequence Name as
+    "ep_b<bvalue>#<directions>", which is much cheaper to read, so try that first.
+
+    Returns (None, None) for a non-diffusion series.
+    """
+    if sequence_name:
+        m = re.search(r"_b(\d+)(?:#(\d+))?", str(sequence_name))
+        if m:
+            return m.group(1), (m.group(2) or None)
+
+    if ds is None:
+        return None, None
+
+    bvals = []
+    for tag in ("0x00189087", "0x0019100c"):
+        if tag in ds:
+            try:
+                bvals.append(float(ds[tag].value))
+            except (TypeError, ValueError):
+                pass
+    if "0x52009230" in ds:
+        try:
+            for fr in ds["0x52009230"].value:
+                if "0x00189117" not in fr:
+                    continue
+                md = fr["0x00189117"].value[0]
+                if "0x00189087" in md:
+                    try:
+                        bvals.append(float(md["0x00189087"].value))
+                    except (TypeError, ValueError):
+                        pass
+        except Exception:
+            pass
+    if not bvals:
+        return None, None
+    return "{:g}".format(max(bvals)), None
+
+
 class BcilDcmConvert:
 
     init_error = True
@@ -362,6 +411,8 @@ class BcilDcmConvert:
                 if mri_identifier == "extended":
                     image_type = variable_data['Image Type']
 
+                max_b, n_dir = get_diffusion_info(ds, variable_data['Sequence_Name'])
+
                 self.series.add_row_dict({
                     "Series Number": series_number,
                     "Time": ds["0x00080031"].value if "0x00080031" in ds else None,
@@ -389,6 +440,8 @@ class BcilDcmConvert:
                     "Multi-band factor": multiband_factor,
                     "PhasePartialFourier": phase_partial_fourier,
                     "SlicePartialFourier": slice_partial_fourier,
+                    "Max b-value": max_b,
+                    "N directions": n_dir,
                     "Total Count of DICOMs": 0,
                     "Example DICOM": file,
                     "Series UID": series_uid,
@@ -596,6 +649,13 @@ class BcilDcmConvert:
                 (self.dcm.df['Series Number'] == item['Series Number']) & (self.dcm.df['Series UID'] == item['Series UID'])]
             # add count
             self.series.df.at[index, 'Total Count of DICOMs'] = len(dcm_row)
+            # A diffusion series is split over many files and the first one often
+            # holds only the b0, so the per-file value recorded above can be 0 for a
+            # multi-shell DWI. Rescan the files of this series for the real maximum.
+            if str(self.series.df.at[index, 'Max b-value']) in ('0', 'None', 'NONE', 'nan', ''):
+                mb = self.max_bvalue_of_series(list(dcm_row['File path']))
+                if mb is not None:
+                    self.series.df.at[index, 'Max b-value'] = mb
             # series numberが同じで series uidが異なるデータが存在する(QSM等)為 周回遅れで処理
             if last_data["series_number"] is not None and last_data["series_number"] != item['Series Number']:
                 self.check_dcm_range(last_data)
@@ -604,6 +664,34 @@ class BcilDcmConvert:
             last_data["instance_numbers"].extend(list(dcm_row["Instance Number"]))
         self.check_dcm_range(last_data)
         return True
+
+    @staticmethod
+    def max_bvalue_of_series(files: list):
+        """Largest b-value over all DICOM files of one series, or None.
+
+        Enhanced MR stores one MR Diffusion macro per frame and a multi-shell DWI is
+        spread over many files, so the maximum has to be taken across the whole
+        series rather than from the example DICOM alone (a 2-shell dMRI with 105
+        files was reported as b=0 because the first file contained only b0 frames).
+        """
+        best = None
+        for p in files:
+            if not p or not os.path.isfile(str(p)):
+                continue
+            try:
+                ds = pydicom.dcmread(str(p), stop_before_pixels=True)
+            except Exception:
+                continue
+            b, _ = get_diffusion_info(ds, None)
+            if b is None:
+                continue
+            try:
+                v = float(b)
+            except ValueError:
+                continue
+            if best is None or v > best:
+                best = v
+        return None if best is None else "{:g}".format(best)
 
     def check_dcm_range(self, data: dict) -> NoReturn:
         series_number = data["series_number"]
