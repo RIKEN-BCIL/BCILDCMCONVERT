@@ -310,7 +310,7 @@ class BcilDcmConvert:
                 read_count += 1
 
                 try:
-                    ds = pydicom.read_file(file)
+                    ds = pydicom.dcmread(file)
                 except InvalidDicomError:
                     self.logger.warning("Warning : skip file (can not read) : " + file)
                     continue
