@@ -58,7 +58,7 @@ class BcilDcmKspaceInfo:
         self.path = str(os.path.abspath(file_path))
         if os.path.exists(self.path) and os.path.isfile(self.path):
             try:
-                self.ds = pydicom.read_file(self.path)
+                self.ds = pydicom.dcmread(self.path)
             except Exception as e:
                 print(self.path + " failre. " + str(e))
                 exit(1)
